@@ -1,0 +1,20 @@
+.DS_Store
+
+# Mac sender (SwiftPM)
+mac/.build/
+mac/.swiftpm/
+
+# Quest receiver (Gradle)
+quest/.gradle/
+quest/.kotlin/
+quest/build/
+quest/app/build/
+quest/local.properties
+*.iml
+.idea/
+
+# Quest native build (CMake/ninja output, contains local paths)
+quest/app/.cxx/
+
+# Release bundles
+dist/
