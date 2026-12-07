@@ -72,14 +72,19 @@
 
     // The mode is given in points. With hiDPI, macOS offers it as a Retina mode at twice the pixels (as long as
     // maxPixels allows) and picks that by default. A mode given in pixels only gets a 1x variant at that size.
+    // 120 Hz, so a desktop can be captured at up to 120 fps like a ProMotion screen; 60 if macOS won't take it.
     CGVirtualDisplaySettings *settings = [[NSClassFromString(@"CGVirtualDisplaySettings") alloc] init];
     settings.hiDPI = hiDPI ? 1 : 0;
-    settings.modes = @[[[NSClassFromString(@"CGVirtualDisplayMode") alloc] initWithWidth:width
-                                                                                  height:height
-                                                                             refreshRate:60]];
-    _settings = settings;
-    if (![_display applySettings:settings]) return nil;
-    return self;
+    for (NSNumber *rate in @[@120, @60]) {
+        settings.modes = @[[[NSClassFromString(@"CGVirtualDisplayMode") alloc] initWithWidth:width
+                                                                                      height:height
+                                                                                 refreshRate:rate.doubleValue]];
+        if ([_display applySettings:settings]) {
+            _settings = settings;
+            return self;
+        }
+    }
+    return nil;
 }
 
 - (CGDirectDisplayID)displayID {

@@ -27,6 +27,7 @@ class StreamClient(
     private val kind: Int,
     private val target: Int,
     private val listener: Listener,
+    @Volatile private var profile: Int = PROFILE_STANDARD,
 ) : Thread("stream-client") {
     interface Listener {
         fun onStatus(text: String)
@@ -35,6 +36,7 @@ class StreamClient(
     }
 
     @Volatile private var running = true
+    @Volatile private var restarting = false
     @Volatile private var socket: Socket? = null
     @Volatile private var output: OutputStream? = null
 
@@ -46,6 +48,14 @@ class StreamClient(
     private var statsSince = 0L
     private val framesShown = AtomicInteger()
     private val questUsTotal = AtomicLong()
+
+    /** Reconnects with another profile: the Mac sets up a new encoder for it (a moment of the last frame). */
+    fun restart(profile: Int) {
+        if (profile == this.profile) return
+        this.profile = profile
+        restarting = true
+        runCatching { socket?.close() }
+    }
 
     fun shutdown() {
         running = false
@@ -63,7 +73,7 @@ class StreamClient(
                     s.tcpNoDelay = true
                     s.connect(InetSocketAddress("127.0.0.1", PORT), 1000)
                     output = s.getOutputStream()
-                    write(helloMessage(kind, target))
+                    write(helloMessage(kind, target, profile))
                     receive(DataInputStream(BufferedInputStream(s.getInputStream(), 1 shl 16)))
                 }
             } catch (e: IOException) {
@@ -73,7 +83,8 @@ class StreamClient(
                 socket = null
                 decoder.release()
             }
-            if (running) SystemClock.sleep(500)
+            if (running && !restarting) SystemClock.sleep(500)
+            restarting = false
         }
     }
 

@@ -82,7 +82,8 @@ final class ClientSession: @unchecked Sendable {  // state is confined to `queue
                 Task { await self.startAudio() }
             } else {
                 let target = body.readBE(UInt32.self, at: 2)
-                Task { await self.startStream(displayID: target == 0 ? CGMainDisplayID() : target) }
+                let profile = StreamProfile(rawValue: body.readBE(UInt32.self, at: 6)) ?? .standard
+                Task { await self.startStream(displayID: target == 0 ? CGMainDisplayID() : target, profile: profile) }
             }
 
         case .listDisplays where kind == .control:
@@ -152,14 +153,22 @@ final class ClientSession: @unchecked Sendable {  // state is confined to `queue
         fitSize(width: display.pixelWidth, height: display.pixelHeight, maxWidth: options.maxWidth, maxHeight: 8192)
     }
 
-    private func startStream(displayID: CGDirectDisplayID) async {
+    private func startStream(displayID: CGDirectDisplayID, profile: StreamProfile) async {
         do {
             guard let info = Desktops.shared.displays().first(where: { $0.id == displayID }) else {
                 return end("That desktop isn't there anymore. Pick another one in Quest Display.")
             }
-            let size = streamSize(info)
-            let motion = options.motionWidth > 0 && options.motionWidth < size.width
-                ? fitSize(width: info.pixelWidth, height: info.pixelHeight, maxWidth: options.motionWidth, maxHeight: 8192)
+            // Movie: one fixed size, fast encoder — no switching sizes, no frames lost to a slow full-size encode.
+            // Coding: a little sharper in motion (2880 still encodes at ~67+ fps), one more refinement pass when still.
+            let fixedWidth = profile == .movie ? min(options.maxWidth, Self.movieWidth) : options.maxWidth
+            let size = fitSize(width: info.pixelWidth, height: info.pixelHeight, maxWidth: fixedWidth, maxHeight: 8192)
+            let motionWidth = switch profile {
+            case .standard: options.motionWidth
+            case .movie: 0
+            case .coding: options.motionWidth > 0 ? max(options.motionWidth, Self.codingMotionWidth) : 0
+            }
+            let motion = motionWidth > 0 && motionWidth < size.width
+                ? fitSize(width: info.pixelWidth, height: info.pixelHeight, maxWidth: motionWidth, maxHeight: 8192)
                 : nil
             let source: FrameSource
             if options.testPattern && info.isMain {
@@ -171,13 +180,16 @@ final class ClientSession: @unchecked Sendable {  // state is confined to `queue
                 source = ScreenCapturer(
                     filter: SCContentFilter(display: display, excludingWindows: []), width: size.width, height: size.height)
             }
-            // Bitrate scales with the picture (for video and motion; still text needs little), up to 100 Mbps.
-            let bitrate = options.bitrateMbps
+            // Bitrate scales with the picture and the frame rate (for video and motion; still text needs little),
+            // up to the Quest decoder's rated 160 Mbps. 2560 wide at 120 fps gets all of it.
+            let bitrate = options.bitrateMbps * Double(options.fps) / 60
+            let maxBitrate = options.maxBitrateMbps
             let encoder = try AdaptiveEncoder(
                 codec: options.codec, stillSize: size, motionSize: motion, fps: options.fps,
-                bitrateMbps: { min(max(bitrate * Double($0.width * $0.height) / Double(1600 * 1000), 8), 100) })
+                fastStill: profile == .movie, refinePasses: profile == .coding ? 3 : 2,
+                bitrateMbps: { min(max(bitrate * Double($0.width * $0.height) / Double(1600 * 1000), 8), maxBitrate) })
 
-            let installed = queue.sync { install(source: source, encoder: encoder, label: info.name) }
+            let installed = queue.sync { install(source: source, encoder: encoder, label: info.name, profile: profile) }
             if installed { try await source.start(fps: options.fps) }
         } catch let error as SCStreamError where error.code == .userDeclined {
             end("Screen Recording permission is needed on the Mac (System Settings → Privacy & Security → Screen & System Audio Recording).")
@@ -186,7 +198,10 @@ final class ClientSession: @unchecked Sendable {  // state is confined to `queue
         }
     }
 
-    private func install(source: FrameSource, encoder: AdaptiveEncoder, label: String) -> Bool {
+    private static let movieWidth = 2560
+    private static let codingMotionWidth = 2880
+
+    private func install(source: FrameSource, encoder: AdaptiveEncoder, label: String, profile: StreamProfile) -> Bool {
         guard !closed else { return false }
         self.source = source
         self.encoder = encoder
@@ -207,10 +222,11 @@ final class ClientSession: @unchecked Sendable {  // state is confined to `queue
         connection.send(content: message(.streamInfo, info), completion: .idempotent)
         encoder.requestKeyFrame()
         let still = "\(encoder.stillSize.width)×\(encoder.stillSize.height)"
+        let mode = profile == .standard ? "" : " (\(profile.name))"
         if let motion = encoder.motionSize {
-            log("Streaming \(label) at \(still) when still, \(motion.width)×\(motion.height) in motion")
+            log("Streaming \(label)\(mode) at \(still) when still, \(motion.width)×\(motion.height) in motion")
         } else {
-            log("Streaming \(label) at \(still)")
+            log("Streaming \(label)\(mode) at \(still), up to \(options.fps) fps")
         }
         return true
     }

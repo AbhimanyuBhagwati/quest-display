@@ -19,6 +19,9 @@ untested so far.
 ## Working on it
 
 - `scripts/run.sh --theater` builds both sides and runs them. See the README for the tools you need.
+- **New to the code?** Start with the [step-by-step guide](docs/guide/README.md).
+- **Test the Mac side without a headset** with [`tools/fake_quest.py`](tools/fake_quest.py) and
+  `--test-pattern`. It speaks the protocol, reports latency, and saves the video for `ffprobe`.
 - **Keep both sides in step.** The Mac and the Quest speak the protocol in
   [docs/PROTOCOL.md](docs/PROTOCOL.md). If you change a message, update both sides and that file.
 - **Measure performance changes.** Include the status-line numbers before and after (and

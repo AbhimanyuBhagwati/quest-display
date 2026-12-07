@@ -4,12 +4,14 @@ import VideoToolbox
 
 /// Sharp when still, smooth in motion.
 ///
-/// Full-resolution frames (e.g. 3600×2338) give perfect text but encode at only ~35 fps; 2560-wide frames keep
-/// 60 fps with ~17 ms encodes and look nearly as good while things move. So:
+/// Full-resolution frames (e.g. 3600×2338) give perfect text but encode at only ~28 fps; 2560-wide frames on the
+/// encoder's fast setting keep 60 fps with ~11 ms encodes and look nearly as good while things move. So:
 /// - still, or occasional changes (typing, a blinking cursor): full resolution;
 /// - sustained motion (≥ 4 frames within 100 ms: scrolling, dragging, video): the smaller "motion" size;
-/// - once motion stops for 150 ms: back to full resolution with a key frame, then two refinement passes (the
-///   same picture encoded again, each adding detail — +2.7 dB on text).
+/// - once motion stops for 150 ms: back to full resolution with a key frame, then refinement passes (the same
+///   picture encoded again, each adding detail — +2.7 dB on text for the first two).
+///
+/// Without a motion size (Movie mode, or `--quality native`) every frame goes to the one "still" encoder.
 ///
 /// Switching size needs a key frame, and frames still coming out of the encoder we switched away from are
 /// dropped, so the Quest never sees sizes mixed up. The Quest decoder is told the largest size up front
@@ -33,18 +35,22 @@ final class AdaptiveEncoder: @unchecked Sendable {
     private var scaler: VTPixelTransferSession?
     private var scaledPool: CVPixelBufferPool?
     private let timer: DispatchSourceTimer
+    private let passes: Int
 
     private static let pauseUs: UInt64 = 150_000
-    private static let passes = 2
 
+    /// `fastStill`: the still encoder uses the fast setting too (Movie mode: every frame, at one size). The motion
+    /// encoder always does: in motion, frame rate matters more than the last decibel.
     init(codec: VideoCodec, stillSize: (width: Int, height: Int), motionSize: (width: Int, height: Int)?, fps: Int,
-         bitrateMbps: ((width: Int, height: Int)) -> Double) throws {
+         fastStill: Bool = false, refinePasses: Int = 2, bitrateMbps: ((width: Int, height: Int)) -> Double) throws {
         self.stillSize = stillSize
         self.motionSize = motionSize
+        passes = refinePasses
         still = try VideoEncoder(codec: codec, width: stillSize.width, height: stillSize.height, fps: fps,
-                                 bitrateMbps: bitrateMbps(stillSize))
+                                 bitrateMbps: bitrateMbps(stillSize), fast: fastStill)
         motion = try motionSize.map {
-            try VideoEncoder(codec: codec, width: $0.width, height: $0.height, fps: fps, bitrateMbps: bitrateMbps($0))
+            try VideoEncoder(codec: codec, width: $0.width, height: $0.height, fps: fps, bitrateMbps: bitrateMbps($0),
+                             fast: true)
         }
         active = still
         timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "adaptive", qos: .userInteractive))
@@ -112,7 +118,7 @@ final class AdaptiveEncoder: @unchecked Sendable {
     private func settle() {
         let now = HostClock.nowMicros()
         let work: (CVPixelBuffer, Bool)? = lock.withLock {
-            guard refinePasses < Self.passes, now - lastFrameUs > Self.pauseUs, let latest else { return nil }
+            guard refinePasses < passes, now - lastFrameUs > Self.pauseUs, let latest else { return nil }
             let switched = active !== still
             active = still
             if switched {

@@ -1,5 +1,5 @@
-// The little the theater draws itself: a faint floor grid, controller rays, and the cursor image.
-// Screens and the menu are compositor layers, not drawn here.
+// The little the theater draws itself besides the cinema (cinema.h): a faint floor grid, controller rays, and the
+// cursor images. Screens and the menu are compositor layers, not drawn here.
 #pragma once
 
 #include <GLES3/gl3.h>
@@ -10,8 +10,11 @@ class Renderer {
 public:
     bool init();
 
-    /// Starts drawing one eye into `framebuffer`. Transparent when passthrough shows through.
+    /// Starts drawing one eye into `framebuffer` (clearing its colour and depth). Transparent when passthrough
+    /// shows through.
     void beginEye(GLuint framebuffer, int width, int height, bool transparent);
+    /// Finishes the eye: its depth buffer is dropped rather than written back.
+    void endEye();
     void drawFloor(const M4& viewProjection, V3 eye, float floorY);
     /// A soft line from `from` to `to`, turned to face `eye`.
     void drawRay(const M4& viewProjection, V3 eye, V3 from, V3 to, V3 color);

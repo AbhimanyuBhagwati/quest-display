@@ -1,14 +1,15 @@
 package dev.questdisplay.receiver
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import android.view.Surface
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * The dark theater: an immersive room where each Mac display or desktop is a screen you can grab, move, resize
- * and curve. The room itself is native OpenXR (cpp/theater.cpp); this side runs the streams, the picker
- * connection and the menu.
+ * The theater: an immersive room (dark, one of the pre-rendered rooms, or passthrough) where each Mac display or
+ * desktop is a screen you can grab, move, resize and curve. The room itself is native OpenXR (cpp/theater.cpp); this side runs
+ * the streams, the picker connection and the menu.
  *
  * Each screen's decoder renders straight into a compositor layer the native side hands us as a [Surface], so
  * the video never takes an extra GPU pass.
@@ -20,10 +21,35 @@ class TheaterActivity : Activity(), PickerClient.Listener, TheaterMenu.Actions {
     private val menu = TheaterMenu(this)
     private var picker: PickerClient? = null
     private var openedInitialScreens = false
+    private val settings by lazy { getSharedPreferences("theater", MODE_PRIVATE) }
+
+    /** Movie or Coding mode ([PROFILE_MOVIE] / [PROFILE_CODING]): how the Mac encodes, and how screens look. */
+    @Volatile private var profile = PROFILE_CODING
+
+    /** The surroundings when passthrough is off: [THEME_DARK] or one of the pre-rendered rooms. */
+    @Volatile private var theme = THEME_DARK
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        profile = settings.getInt(KEY_PROFILE, PROFILE_CODING)
+        theme = settings.getInt(KEY_THEME, THEME_DARK)
+        // For trying a room straight from a shell: adb shell am start -n …/.TheaterActivity --ei theme 2
+        intent?.getIntExtra(KEY_THEME, -1)?.takeIf { it >= 0 }?.let { theme = it }
         handle = nativeCreate()
+        applyLook(profile)
+        menu.setProfile(profile)
+        nativeSetTheme(handle, theme)
+    }
+
+    /** The same from a shell while the theater is open (it's single-task): switches rooms without saving the choice. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val theater = handle.takeIf { it != 0L } ?: return
+        intent.getIntExtra(KEY_THEME, -1).takeIf { it >= 0 }?.let {
+            theme = it
+            nativeSetPassthrough(theater, false)
+            nativeSetTheme(theater, it)
+        }
     }
 
     override fun onStart() {
@@ -82,6 +108,17 @@ class TheaterActivity : Activity(), PickerClient.Listener, TheaterMenu.Actions {
         handle.takeIf { it != 0L }?.let { nativeSetPassthrough(it, on) }
     }
 
+    /** The room around the screens (passthrough off), remembered for next time. */
+    override fun setTheme(theme: Int) {
+        if (theme != this.theme) {
+            this.theme = theme
+            settings.edit().putInt(KEY_THEME, theme).apply()
+        }
+        val theater = handle.takeIf { it != 0L } ?: return
+        nativeSetPassthrough(theater, false)
+        nativeSetTheme(theater, theme)
+    }
+
     override fun setCurved(on: Boolean) {
         handle.takeIf { it != 0L }?.let { nativeSetCurved(it, on) }
     }
@@ -90,8 +127,32 @@ class TheaterActivity : Activity(), PickerClient.Listener, TheaterMenu.Actions {
         handle.takeIf { it != 0L }?.let { nativeSetMenuVisible(it, false) }
     }
 
+    /** Movie: vivid colour, no sharpening (it would add edges to film grain). Coding: sharpened text, exact colour. */
+    override fun setProfile(profile: Int) {
+        if (profile != this.profile) {
+            this.profile = profile
+            settings.edit().putInt(KEY_PROFILE, profile).apply()
+            streams.values.forEach { it.restart(profile) }
+        }
+        applyLook(profile)
+        menu.setProfile(profile)
+    }
+
+    private fun applyLook(profile: Int) {
+        val theater = handle.takeIf { it != 0L } ?: return
+        val movie = profile == PROFILE_MOVIE
+        nativeSetVivid(theater, movie)
+        nativeSetSharpen(theater, !movie)
+        // 120 Hz in both: 24, 30 and 60 fps all divide into it evenly, so every frame is shown for the same time.
+        nativeSetRefreshRate(theater, 120f)
+    }
+
     override fun setRefreshRate(hz: Float) {
         handle.takeIf { it != 0L }?.let { nativeSetRefreshRate(it, hz) }
+    }
+
+    override fun setVivid(on: Boolean) {
+        handle.takeIf { it != 0L }?.let { nativeSetVivid(it, on) }
     }
 
     override fun setSharpen(on: Boolean) {
@@ -112,7 +173,7 @@ class TheaterActivity : Activity(), PickerClient.Listener, TheaterMenu.Actions {
 
     @Suppress("unused")
     fun onScreenSurface(screenId: Int, kind: Int, target: Int, surface: Surface) {
-        val client = StreamClient(surface, kind, target, object : StreamClient.Listener {
+        val client = StreamClient(surface, kind, target, profile = profile, listener = object : StreamClient.Listener {
             override fun onStatus(text: String) {}
 
             override fun onVideoSize(width: Int, height: Int) {
@@ -148,8 +209,11 @@ class TheaterActivity : Activity(), PickerClient.Listener, TheaterMenu.Actions {
     }
 
     @Suppress("unused")
-    fun onModes(passthrough: Boolean, curved: Boolean, menuExpanded: Boolean, refreshRate: Float, sharpen: Boolean) {
-        menu.setModes(passthrough, curved, menuExpanded, refreshRate, sharpen)
+    fun onModes(
+        passthrough: Boolean, curved: Boolean, menuExpanded: Boolean, refreshRate: Float, sharpen: Boolean, vivid: Boolean,
+        theme: Int,
+    ) {
+        menu.setModes(passthrough, curved, menuExpanded, refreshRate, sharpen, vivid, theme)
     }
 
     @Suppress("unused")
@@ -161,13 +225,18 @@ class TheaterActivity : Activity(), PickerClient.Listener, TheaterMenu.Actions {
     private external fun nativeCloseScreen(handle: Long, screenId: Int)
     private external fun nativeSetVideoSize(handle: Long, screenId: Int, width: Int, height: Int)
     private external fun nativeSetPassthrough(handle: Long, on: Boolean)
+    private external fun nativeSetTheme(handle: Long, theme: Int)
     private external fun nativeSetCurved(handle: Long, on: Boolean)
     private external fun nativeSetMenuVisible(handle: Long, visible: Boolean)
     private external fun nativeArrange(handle: Long)
     private external fun nativeSetRefreshRate(handle: Long, hz: Float)
     private external fun nativeSetSharpen(handle: Long, on: Boolean)
+    private external fun nativeSetVivid(handle: Long, on: Boolean)
 
     private companion object {
+        const val KEY_PROFILE = "profile"
+        const val KEY_THEME = "theme"
+
         init {
             System.loadLibrary("questtheater")
         }

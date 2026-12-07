@@ -53,6 +53,11 @@ const val KIND_CONTROL = 0
 const val KIND_DISPLAY = 2
 const val KIND_AUDIO = 3
 
+/** How the Mac encodes a display stream (HELLO's profile). */
+const val PROFILE_STANDARD = 0  // the Mac's --quality setting: full resolution when still, 2560 wide in motion
+const val PROFILE_MOVIE = 1  // one size (2560 wide), fast encoder: every frame, up to 120 fps
+const val PROFILE_CODING = 2  // full resolution when still, refined; 2880 wide in motion
+
 /** Display list flags. */
 const val DISPLAY_MAIN = 1
 const val DISPLAY_DESKTOP = 2
@@ -69,8 +74,9 @@ fun message(type: Int, payloadSize: Int, fill: ByteBuffer.() -> Unit = {}): Byte
     return buffer.array()
 }
 
-fun helloMessage(kind: Int, target: Int, panelWidth: Int = 0, panelHeight: Int = 0) = message(MSG_HELLO, 14) {
-    put(PROTOCOL_VERSION.toByte()).put(kind.toByte()).putInt(target).putInt(panelWidth).putInt(panelHeight)
+/** Version u8, kind u8, target u32, profile u32 (display streams), reserved u32. */
+fun helloMessage(kind: Int, target: Int, profile: Int = PROFILE_STANDARD) = message(MSG_HELLO, 14) {
+    put(PROTOCOL_VERSION.toByte()).put(kind.toByte()).putInt(target).putInt(profile).putInt(0)
 }
 
 fun DataInputStream.readString16(): String {

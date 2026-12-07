@@ -1,11 +1,15 @@
-// The dark theater: an immersive OpenXR room where each Mac window is a screen you can grab, move, resize
-// and curve. Video never touches our GPU work: each screen is an Android-surface swapchain that the Kotlin
-// decoder renders into directly, shown by the Quest compositor as a quad or cylinder layer (sharpest text,
-// least power). We only draw the floor grid and the controller rays.
+// The theater: an immersive OpenXR room where each Mac window is a screen you can grab, move, resize and
+// curve. Video never touches our GPU work: each screen is an Android-surface swapchain that the Kotlin decoder
+// renders into directly, shown by the Quest compositor as a quad or cylinder layer (sharpest text, least
+// power). The rooms around you are pre-rendered cube layers (environment.h); we draw only the dark room's floor
+// grid (or the cinema, if it can't be shown pre-rendered) and the controller rays.
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+#include <android/asset_manager_jni.h>
 #include <android/log.h>
+#include <sys/system_properties.h>
 #include <jni.h>
 #include <unistd.h>
 
@@ -15,6 +19,7 @@
 #include <openxr/openxr_platform.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -22,6 +27,8 @@
 #include <thread>
 #include <vector>
 
+#include "cinema.h"
+#include "environment.h"
 #include "renderer.h"
 #include "xmath.h"
 
@@ -40,7 +47,7 @@ bool check(XrResult result, const char* what) {
 #define XR(call) check((call), #call)
 
 constexpr float kPi = 3.14159265f;
-constexpr int kPanelWidth = 1280, kPanelHeight = 800;       // menu, in pixels
+constexpr int kPanelWidth = 1280, kPanelHeight = 940;       // menu, in pixels
 constexpr float kPanelMetresWide = 0.62f;                    // menu, in metres
 constexpr float kTabMetresWide = 0.16f;                      // minimized menu tab
 constexpr int kCursorSize = 64;
@@ -48,12 +55,29 @@ constexpr float kFloorY = -1.25f;                            // seated: floor ~1
 constexpr float kScreenDistance = 1.5f;                      // where new screens go
 constexpr float kScreenLift = 0.08f;                         // a little above eye level, menu below
 constexpr float kScreenGap = 3.0f * 3.14159265f / 180;       // between screens side by side
-constexpr float kMinWidth = 0.3f, kMaxWidth = 8.0f;          // metres
+constexpr float kMinWidth = 0.3f, kMaxWidth = 16.0f;         // metres (the cinema's screen is 11.5)
 constexpr float kBarWidth = 0.24f, kBarHeight = 0.024f;      // the move bar under a screen
 constexpr float kBarGap = 0.045f;                            // bottom edge → bar centre
 constexpr float kCornerZone = 0.09f;                         // grab this close to a corner to resize
 constexpr float kHandleSize = 0.07f;                         // corner bracket
 constexpr int kBarPixelsWide = 256, kBarPixelsHigh = 32;
+// Surroundings. Dark is drawn live; the rest are pre-rendered (quest/environments). The Cinema is drawn live only
+// if it can't be shown pre-rendered.
+constexpr int kThemeDark = 0, kThemeCinema = 1, kThemeStarry = 2, kThemeLibrary = 3, kThemeHall = 4, kThemeTest = 9;
+const char* environmentName(int theme) {
+    switch (theme) {
+        case kThemeCinema: return "cinema";
+        case kThemeStarry: return "starry";
+        case kThemeLibrary: return "library";
+        case kThemeHall: return "great_hall";
+        case kThemeTest: return "test_pattern";
+        default: return nullptr;
+    }
+}
+// How bright the cinema takes the main screen to be on average, for the light it throws into the room (films
+// average 10–20 % of white), and that light's colour (films run a little cool of the room's candlelight).
+constexpr float kScreenGlow = 0.18f;
+constexpr float kScreenTint[3] = {0.88f, 0.94f, 1.0f};
 
 struct Screen {
     int id = 0;
@@ -67,6 +91,11 @@ struct Screen {
     float aspect = 16.0f / 10.0f;
     float radius = 1.6f;          // curvature radius when curved (≈ distance to the viewer)
     bool hasVideo = false;        // hidden until the first frame's size is known
+    // On the cinema's big screen; where it was before, to go back to when you leave the cinema.
+    bool staged = false;
+    V3 homeCenter;
+    Quat homeOrientation{0, 0, 0, 1};
+    float homeWidth = 0, homeRadius = 0;
     float height() const { return width / aspect; }
     V3 normal() const { return rotate(orientation, {0, 0, 1}); }
 };
@@ -125,11 +154,21 @@ public:
         curved_ = on && hasCylinder_;
         notifyModes();
     }
-    /// Display refresh rate: the closest the headset offers to `hz`.
+    /// Display refresh rate: exactly `hz` if the headset takes it, else the closest it offers.
     void setRefreshRate(float hz);
     /// Text filter: super-sampling alone (smooth), or with the compositor's sharpening too (crisp).
     void setSharpen(bool on) {
         sharpen_ = on;
+        notifyModes();
+    }
+    /// Colour: accurate (screens shown as the sRGB they are), or vivid (declared P3, so the compositor
+    /// stretches them out to the panel's full gamut: more saturated colours, greys unchanged).
+    void setVivid(bool on) {
+        vivid_ = on;
+        if (setColorSpace_) {
+            XrResult result = setColorSpace_(session_, on ? XR_COLOR_SPACE_P3_FB : XR_COLOR_SPACE_REC709_FB);
+            LOGI("Colour: %s (result %d)", on ? "vivid, screens declared P3" : "accurate, Rec.709", result);
+        }
         notifyModes();
     }
     /// Lines all screens up side by side in front of the viewer, keeping their left-to-right order.
@@ -139,6 +178,8 @@ public:
         if (expanded) placePanel();
         notifyModes();
     }
+    /// Surroundings: the dark room (a faint floor grid) or the cinema. Passthrough, when on, shows instead.
+    void setTheme(int theme);
 
 private:
     JNIEnv* env_ = nullptr;
@@ -149,6 +190,20 @@ private:
     EGLContext context_ = EGL_NO_CONTEXT;
     EGLSurface pbuffer_ = EGL_NO_SURFACE;
     Renderer renderer_;
+    Cinema cinema_;
+    Environment environment_;
+    jobject assetManager_ = nullptr;
+    AAssetManager* assets_ = nullptr;
+    bool cinemaBuilt_ = false, cinemaFailed_ = false, srgbEyes_ = false;
+    bool liveCinema_ = false;  // the Cinema theme drawn live (it couldn't be shown pre-rendered)
+    int theme_ = kThemeDark;
+    // How much of the big screen's light the pre-rendered cinema shows: eases to kScreenGlow while a picture plays.
+    float screenLight_ = 0;
+    bool screenLightOn_ = false;
+    // Where the cinema stands: its anchor (the viewer's seat, at eye level) and the way it faces.
+    V3 cinemaOrigin_;
+    float cinemaYaw_ = 0;
+    int stageScreenId_ = -1;  // the screen put on the cinema's big screen
 
     XrInstance instance_ = XR_NULL_HANDLE;
     XrSystemId system_ = XR_NULL_SYSTEM_ID;
@@ -158,7 +213,11 @@ private:
     bool running_ = false, exitRequested_ = false;
 
     bool hasCylinder_ = false, hasPassthrough_ = false, hasPerf_ = false, hasLayerSettings_ = false,
-         hasHandInteraction_ = false, hasImageLayout_ = false, hasRefreshRate_ = false;
+         hasHandInteraction_ = false, hasImageLayout_ = false, hasRefreshRate_ = false, hasColorScaleBias_ = false,
+         hasCube_ = false;
+    // The headset darkens everything it shows: measured, output ≈ 0.988 × input − 0.051 in linear light, so
+    // anything under ~5 % of white turns black (macOS's dark greys among them). Screens get the inverse.
+    float lift_ = 0.051f, gain_ = 1.012f;
     PFN_xrEnumerateDisplayRefreshRatesFB enumerateRefreshRates_ = nullptr;
     PFN_xrRequestDisplayRefreshRateFB requestRefreshRate_ = nullptr;
     PFN_xrGetDisplayRefreshRateFB getRefreshRate_ = nullptr;
@@ -167,6 +226,8 @@ private:
     bool hasColorSpace_ = false;
     float refreshRate_ = 0;
     bool sharpen_ = false;
+    bool vivid_ = true;  // a little more saturation than exact: the panel is sRGB, the Mac's display is P3
+    PFN_xrSetColorSpaceFB setColorSpace_ = nullptr;
     PFN_xrCreateSwapchainAndroidSurfaceKHR createSurfaceSwapchain_ = nullptr;
     PFN_xrCreatePassthroughFB createPassthrough_ = nullptr;
     PFN_xrCreatePassthroughLayerFB createPassthroughLayer_ = nullptr;
@@ -180,6 +241,7 @@ private:
         XrSwapchain swapchain = XR_NULL_HANDLE;
         int width = 0, height = 0;
         std::vector<GLuint> framebuffers;
+        GLuint depth = 0;  // one multisampled depth buffer, shared by the swapchain's images
     } eyes_[2];
 
     XrSwapchain cursorSwapchain_ = XR_NULL_HANDLE, barSwapchain_ = XR_NULL_HANDLE, cornerSwapchain_ = XR_NULL_HANDLE;
@@ -235,16 +297,21 @@ private:
         V3 d = point - headPosition_;
         return std::remainder(std::atan2(-d.x, -d.z) - heading(), 2 * kPi);
     }
+    /// Whether a screen is drawn curved: all of them when Curved is on, except the one on the pre-rendered
+    /// cinema's screen, which is flat like the screen it covers.
+    bool curved(const Screen& s) const {
+        return curved_ && !(theme_ == kThemeCinema && !liveCinema_ && s.id == stageScreenId_);
+    }
     /// A point on a screen, `x` along its width (arc length when curved) and `y` up from its centre.
     V3 screenPoint(const Screen& s, float x, float y) const {
-        if (!curved_) return s.center + rotate(s.orientation, {x, y, 0});
+        if (!curved(s)) return s.center + rotate(s.orientation, {x, y, 0});
         float a = x / s.radius;
         V3 axis = s.center + s.normal() * s.radius;
         return axis + rotate(s.orientation, {s.radius * std::sin(a), y, -s.radius * std::cos(a)});
     }
     /// The screen's orientation at `x` along it (turned with the curve when curved).
     Quat screenOrientation(const Screen& s, float x) const {
-        return curved_ ? qmul(s.orientation, qaxis({0, 1, 0}, -x / s.radius)) : s.orientation;
+        return curved(s) ? qmul(s.orientation, qaxis({0, 1, 0}, -x / s.radius)) : s.orientation;
     }
     XrSwapchain staticImage(int width, int height, Renderer::Shape shape);
     Hit hitPanel(V3 origin, V3 direction) const;
@@ -257,7 +324,34 @@ private:
         return nullptr;
     }
     void notifyModes() {
-        env_->CallVoidMethod(activity, onModes_, passthroughOn_, curved_, panelExpanded_, refreshRate_, sharpen_);
+        env_->CallVoidMethod(activity, onModes_, passthroughOn_, curved_, panelExpanded_, refreshRate_, sharpen_, vivid_,
+                             theme_);
+    }
+    void placeCinema();
+    /// Builds the cinema to draw live, once. False if it can't be.
+    bool buildLiveCinema();
+    /// Turns the surroundings to face where the viewer looks, centred on them at eye level (where the
+    /// pre-rendered rooms were seen from).
+    void faceRoom() {
+        cinemaYaw_ = heading();
+        cinemaOrigin_ = headPosition_;
+    }
+    void putOnStage(Screen& s);
+    bool onStage(const Screen& s) const;
+    CinemaFrame cinemaFrame() const;
+    /// World (LOCAL space) to the cinema's anchor space and back: a turn about the vertical, and an offset.
+    V3 toCinemaDirection(V3 d) const {
+        float c = std::cos(cinemaYaw_), s = std::sin(cinemaYaw_);
+        return {c * d.x - s * d.z, d.y, s * d.x + c * d.z};
+    }
+    V3 toCinema(V3 world) const { return toCinemaDirection(world - cinemaOrigin_); }
+    V3 fromCinema(V3 a) const {
+        float c = std::cos(cinemaYaw_), s = std::sin(cinemaYaw_);
+        return cinemaOrigin_ + V3{c * a.x + s * a.z, a.y, -s * a.x + c * a.z};
+    }
+    M4 cinemaModel() const {
+        float c = std::cos(cinemaYaw_), s = std::sin(cinemaYaw_);
+        return {{c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, cinemaOrigin_.x, cinemaOrigin_.y, cinemaOrigin_.z, 1}};
     }
     /// The menu, or its small tab when minimized (sitting where the menu's bottom edge was).
     float panelWidth() const { return panelExpanded_ ? kPanelMetresWide : kTabMetresWide; }
@@ -334,6 +428,8 @@ bool Theater::initXr() {
     optional(XR_FB_COMPOSITION_LAYER_IMAGE_LAYOUT_EXTENSION_NAME, hasImageLayout_);
     optional(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME, hasRefreshRate_);
     optional(XR_FB_COLOR_SPACE_EXTENSION_NAME, hasColorSpace_);
+    optional(XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME, hasColorScaleBias_);
+    optional(XR_KHR_COMPOSITION_LAYER_CUBE_EXTENSION_NAME, hasCube_);
     std::string all;
     for (auto& e : available) all += std::string(e.extensionName) + " ";
     LOGI("OpenXR extensions on this headset: %s", all.c_str());
@@ -394,9 +490,8 @@ bool Theater::initSession() {
     if (XR(xrGetSystemProperties(instance_, system_, &properties)))
         maxLayers_ = properties.graphicsProperties.maxLayerCount;
     if (hasColorSpace_) {
-        PFN_xrSetColorSpaceFB setColorSpace = nullptr;
-        xrGetInstanceProcAddr(instance_, "xrSetColorSpaceFB", reinterpret_cast<PFN_xrVoidFunction*>(&setColorSpace));
-        XrResult result = setColorSpace ? setColorSpace(session_, XR_COLOR_SPACE_REC709_FB) : XR_ERROR_FUNCTION_UNSUPPORTED;
+        xrGetInstanceProcAddr(instance_, "xrSetColorSpaceFB", reinterpret_cast<PFN_xrVoidFunction*>(&setColorSpace_));
+        XrResult result = setColorSpace_ ? setColorSpace_(session_, XR_COLOR_SPACE_REC709_FB) : XR_ERROR_FUNCTION_UNSUPPORTED;
         LOGI("Colour: headset native space %d; screens shown as Rec.709 (sRGB) -> %d", colorProperties.colorSpace, result);
     }
 
@@ -499,22 +594,45 @@ bool Theater::initSwapchains() {
     for (int64_t f : formats)
         if (f == GL_SRGB8_ALPHA8) format = f;
 
-    auto framebuffersFor = [&](XrSwapchain swapchain) {
+    srgbEyes_ = format == GL_SRGB8_ALPHA8;
+
+    // Eyes: the recommended size with 4× multisampling and a depth buffer, for the cinema's fine edges (rows of
+    // seats, steps, trim). On the Quest's tiled GPU the samples resolve on chip, so this costs little.
+    auto textureMultisample = reinterpret_cast<PFNGLFRAMEBUFFERTEXTURE2DMULTISAMPLEEXTPROC>(
+        eglGetProcAddress("glFramebufferTexture2DMultisampleEXT"));
+    auto storageMultisample = reinterpret_cast<PFNGLRENDERBUFFERSTORAGEMULTISAMPLEEXTPROC>(
+        eglGetProcAddress("glRenderbufferStorageMultisampleEXT"));
+    const char* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    GLint samples = 1;
+    if (extensions && std::strstr(extensions, "GL_EXT_multisampled_render_to_texture") && textureMultisample &&
+        storageMultisample) {
+        glGetIntegerv(GL_MAX_SAMPLES_EXT, &samples);
+        samples = std::min(samples, 4);
+    }
+    auto framebuffersFor = [&](Eye& eye) {
         uint32_t imageCount = 0;
-        xrEnumerateSwapchainImages(swapchain, 0, &imageCount, nullptr);
+        xrEnumerateSwapchainImages(eye.swapchain, 0, &imageCount, nullptr);
         std::vector<XrSwapchainImageOpenGLESKHR> images(imageCount, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
-        xrEnumerateSwapchainImages(swapchain, imageCount, &imageCount,
+        xrEnumerateSwapchainImages(eye.swapchain, imageCount, &imageCount,
                                    reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
-        std::vector<GLuint> framebuffers(imageCount);
-        glGenFramebuffers(imageCount, framebuffers.data());
+        glGenRenderbuffers(1, &eye.depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, eye.depth);
+        if (samples > 1) storageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH_COMPONENT24, eye.width, eye.height);
+        else glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, eye.width, eye.height);
+        eye.framebuffers.resize(imageCount);
+        glGenFramebuffers(imageCount, eye.framebuffers.data());
         for (uint32_t i = 0; i < imageCount; i++) {
-            glBindFramebuffer(GL_FRAMEBUFFER, framebuffers[i]);
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, images[i].image, 0);
+            glBindFramebuffer(GL_FRAMEBUFFER, eye.framebuffers[i]);
+            if (samples > 1)
+                textureMultisample(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, images[i].image, 0, samples);
+            else
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, images[i].image, 0);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, eye.depth);
+            GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            if (status != GL_FRAMEBUFFER_COMPLETE) LOGE("Eye framebuffer incomplete: 0x%x", status);
         }
-        return framebuffers;
     };
 
-    // Eyes: only the floor and rays are drawn here, so 80% of the recommended size is plenty.
     xrEnumerateViewConfigurationViews(instance_, system_, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &count,
                                       nullptr);
     std::vector<XrViewConfigurationView> views(count, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
@@ -522,8 +640,8 @@ bool Theater::initSwapchains() {
                                       views.data());
     for (int i = 0; i < 2; i++) {
         Eye& eye = eyes_[i];
-        eye.width = static_cast<int>(views[i].recommendedImageRectWidth * 0.8f);
-        eye.height = static_cast<int>(views[i].recommendedImageRectHeight * 0.8f);
+        eye.width = static_cast<int>(views[i].recommendedImageRectWidth);
+        eye.height = static_cast<int>(views[i].recommendedImageRectHeight);
         XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
         info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
         info.format = format;
@@ -534,8 +652,10 @@ bool Theater::initSwapchains() {
         info.arraySize = 1;
         info.mipCount = 1;
         if (!XR(xrCreateSwapchain(session_, &info, &eye.swapchain))) return false;
-        eye.framebuffers = framebuffersFor(eye.swapchain);
+        framebuffersFor(eye);
     }
+    LOGI("Eye buffers %dx%d, %d× multisampling, %s", eyes_[0].width, eyes_[0].height, samples,
+         srgbEyes_ ? "sRGB" : "linear");
 
     // Handle images, drawn once: the cursor dot, the move bar and the resize bracket.
     cursorSwapchain_ = staticImage(kCursorSize, kCursorSize, Renderer::Cursor);
@@ -623,6 +743,7 @@ void Theater::addScreen(int kind, int target) {
     s.surface = env_->NewGlobalRef(surface);
 
     placeScreen(s);
+    if (theme_ == kThemeCinema && !screen(stageScreenId_)) putOnStage(s);  // the first screen goes up front
     screens_.push_back(s);
 
     env_->CallVoidMethod(activity, onScreenSurface_, s.id, kind, target, s.surface);
@@ -664,9 +785,13 @@ void Theater::placeScreen(Screen& s) {
 }
 
 void Theater::arrangeScreens() {
-    if (screens_.empty()) return;
+    // In the cinema, also turn the room to face where you look and put the main screen back up front.
+    if (theme_ == kThemeCinema) placeCinema();
+    else if (environmentName(theme_)) faceRoom();
     std::vector<Screen*> order;
-    for (auto& s : screens_) order.push_back(&s);
+    for (auto& s : screens_)
+        if (theme_ != kThemeCinema || s.id != stageScreenId_) order.push_back(&s);
+    if (order.empty()) return placePanel();
     std::sort(order.begin(), order.end(), [&](Screen* a, Screen* b) { return yawOf(a->center) > yawOf(b->center); });
     std::vector<float> halves;
     float total = kScreenGap * static_cast<float>(order.size() - 1);
@@ -700,21 +825,131 @@ void Theater::closeScreen(int id) {
 
 void Theater::setVideoSize(int id, int width, int height) {
     if (Screen* s = screen(id); s && width > 0 && height > 0) {
+        bool staged = theme_ == kThemeCinema && id == stageScreenId_ && onStage(*s);
         s->aspect = static_cast<float>(width) / height;
         s->hasVideo = true;
+        if (staged) putOnStage(*s);  // refit the big screen to the picture's shape
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Surroundings
+
+bool Theater::buildLiveCinema() {
+    if (!cinemaBuilt_ && !cinemaFailed_) {
+        cinemaBuilt_ = cinema_.init(kFloorY, srgbEyes_);
+        cinemaFailed_ = !cinemaBuilt_;
+        if (cinemaFailed_) LOGE("The cinema couldn't be built; staying in the dark room");
+    }
+    return cinemaBuilt_;
+}
+
+void Theater::setTheme(int theme) {
+    const bool preRendered = environmentName(theme) && hasCube_ && assets_;
+    const bool live = theme == kThemeCinema && !preRendered && buildLiveCinema();
+    int chosen = preRendered || live ? theme : kThemeDark;
+
+    if (theme_ == kThemeCinema && chosen != kThemeCinema) {
+        for (auto& s : screens_) {  // give the cinema's screen back its place in the room
+            if (!s.staged) continue;
+            s.center = s.homeCenter;
+            s.orientation = s.homeOrientation;
+            s.width = s.homeWidth;
+            s.radius = s.homeRadius;
+            s.staged = false;
+        }
+        stageScreenId_ = -1;
+    }
+    liveCinema_ = live;
+    if (chosen != theme_) {
+        theme_ = chosen;
+        if (chosen == kThemeCinema) placeCinema();
+        else faceRoom();
+    }
+    if (environmentName(chosen) && !live) environment_.load(assets_, environmentName(chosen));
+    else environment_.unload();
+    LOGI("Theme %d", theme_);
+    notifyModes();
+}
+
+/// Stands the cinema around the viewer, its screen where they're looking, and puts the main screen on it.
+void Theater::placeCinema() {
+    faceRoom();
+    Screen* main = screen(stageScreenId_);
+    if (!main) {  // the biggest screen showing something (the first, if they're all the same)
+        for (auto& s : screens_)
+            if (!main || (s.hasVideo && !main->hasVideo) ||
+                (s.hasVideo == main->hasVideo && s.width * s.height() > main->width * main->height() + 1e-3f))
+                main = &s;
+    }
+    if (main) putOnStage(*main);
+}
+
+void Theater::putOnStage(Screen& s) {
+    if (!s.staged) {
+        s.homeCenter = s.center;
+        s.homeOrientation = s.orientation;
+        s.homeWidth = s.width;
+        s.homeRadius = s.radius;
+        s.staged = true;
+    }
+    s.width = std::min(Cinema::kScreenWidth, Cinema::kScreenHeight * s.aspect);
+    s.center = fromCinema({0, Cinema::kScreenCenterY, Cinema::kScreenZ});
+    s.orientation = qaxis({0, 1, 0}, cinemaYaw_);
+    s.radius = -Cinema::kScreenZ;  // curved: centred on the viewer's seat
+    stageScreenId_ = s.id;
+}
+
+bool Theater::onStage(const Screen& s) const {
+    V3 offset = toCinema(s.center) - V3{0, Cinema::kScreenCenterY, Cinema::kScreenZ};
+    return length(offset) < 0.75f && toCinemaDirection(s.normal()).z > 0.97f;
+}
+
+CinemaFrame Theater::cinemaFrame() const {
+    CinemaFrame f;
+    f.screenCenter = {0, Cinema::kScreenCenterY, Cinema::kScreenZ};
+    f.screenRight = {Cinema::kScreenWidth / 2, 0, 0};
+    f.screenUp = {0, Cinema::kScreenHeight / 2, 0};
+    f.matteHalfWidth = Cinema::kScreenWidth / 2;
+    f.matteHalfHeight = Cinema::kScreenHeight / 2;
+    const Screen* glow = nullptr;  // the screen on stage, else the biggest one playing
+    for (const auto& s : screens_) {
+        if (!s.hasVideo) continue;
+        if (s.id == stageScreenId_) {
+            glow = &s;
+            break;
+        }
+        if (!glow || s.width * s.height() > glow->width * glow->height()) glow = &s;
+    }
+    if (!glow) return f;
+    f.screenCenter = toCinema(glow->center);
+    f.screenRight = toCinemaDirection(rotate(glow->orientation, {1, 0, 0})) * (glow->width / 2);
+    f.screenUp = toCinemaDirection(rotate(glow->orientation, {0, 1, 0})) * (glow->height() / 2);
+    f.screenRadiance = kScreenGlow;
+    if (onStage(*glow)) {  // masking closes in around the picture, whatever its shape
+        f.matteHalfWidth = std::max(glow->width / 2 - 0.03f, 0.0f);
+        f.matteHalfHeight = std::max(glow->height() / 2 - 0.03f, 0.0f);
+    }
+    return f;
+}
+
 void Theater::setRefreshRate(float hz) {
-    if (refreshRates_.empty()) return;
-    float best = refreshRates_[0];
-    for (float r : refreshRates_)
-        if (std::fabs(r - hz) < std::fabs(best - hz)) best = r;
-    XrResult result = requestRefreshRate_(session_, best);
+    if (!requestRefreshRate_) return;
+    // Ask for exactly the rate pressed. Horizon OS build 210 lists only the rate the display runs at right
+    // now (72), so picking from that list always chose 72. If the exact rate is refused, the nearest listed one.
+    float asked = hz;
+    XrResult result = requestRefreshRate_(session_, hz);
+    if (XR_FAILED(result) && !refreshRates_.empty()) {
+        asked = refreshRates_[0];
+        for (float r : refreshRates_)
+            if (std::fabs(r - hz) < std::fabs(asked - hz)) asked = r;
+        result = requestRefreshRate_(session_, asked);
+    }
     float current = 0;
     if (getRefreshRate_) getRefreshRate_(session_, &current);
-    refreshRate_ = XR_SUCCEEDED(result) ? best : current;
-    LOGI("Refresh rate: asked for %.0f Hz (result %d), display now reports %.0f Hz", best, result, current);
+    LOGI("Refresh rate: asked for %.0f Hz (result %d), display now reports %.0f Hz", asked, result, current);
+    // The switch takes a frame or two; DISPLAY_REFRESH_RATE_CHANGED then reports what the display really runs at.
+    refreshRate_ = XR_SUCCEEDED(result) ? asked : current;
     notifyModes();
 }
 
@@ -749,7 +984,7 @@ Hit Theater::hitScreen(const Screen& s, V3 origin, V3 direction) const {
     Hit hit;
     float t, x, y;
     V3 point, normal;
-    if (!curved_) {
+    if (!curved(s)) {
         V3 n = s.normal();
         float facingDot = dot(direction, n);
         if (facingDot > -1e-4f) return hit;  // pointing away or from behind
@@ -1053,10 +1288,12 @@ void Theater::pollEvents() {
                 begin.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 running_ = XR(xrBeginSession(session_, &begin));
 
-                // Nothing here is heavy: let the headset run cool.
+                // Highest clocks the headset can hold indefinitely. At POWER_SAVINGS (691 MHz CPU, 285 MHz GPU)
+                // the theater missed ~0.4 % of its frames once streams ran at 120 fps. (BOOST is for short bursts
+                // and gets throttled, so it would do worse over a film.)
                 if (setPerformanceLevel_) {
-                    setPerformanceLevel_(session_, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_POWER_SAVINGS_EXT);
-                    setPerformanceLevel_(session_, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_POWER_SAVINGS_EXT);
+                    setPerformanceLevel_(session_, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+                    setPerformanceLevel_(session_, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
                 }
             } else if (state_ == XR_SESSION_STATE_STOPPING) {
                 xrEndSession(session_);
@@ -1066,6 +1303,12 @@ void Theater::pollEvents() {
             }
         } else if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
             exitRequested_ = true;
+        } else if (event.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
+            auto* changed = reinterpret_cast<XrEventDataDisplayRefreshRateChangedFB*>(&event);
+            LOGI("Display refresh rate changed: %.0f → %.0f Hz", changed->fromDisplayRefreshRate,
+                 changed->toDisplayRefreshRate);
+            refreshRate_ = changed->toDisplayRefreshRate;
+            notifyModes();
         }
         event = {XR_TYPE_EVENT_DATA_BUFFER};
     }
@@ -1088,7 +1331,8 @@ void Theater::frame() {
         std::string rates;
         for (float r : refreshRates_) rates += std::to_string(static_cast<int>(r)) + " ";
         LOGI("Refresh rates offered: %s(result %d)", rates.c_str(), result);
-        // This Horizon OS build lists none; the Quest 3 panel runs at these, so ask for them directly.
+        // Some Horizon OS builds list none; the Quest 3 panel runs at these. (An app whose manifest doesn't list the
+        // headset in com.oculus.supportedDevices is offered only 72.)
         if (refreshRates_.empty()) refreshRates_ = {72, 80, 90, 120};
         // 120 Hz: a 60 fps stream then gets exactly two refreshes per frame, so scrolling doesn't judder.
         if (!refreshRates_.empty()) setRefreshRate(120);
@@ -1102,6 +1346,14 @@ void Theater::frame() {
         headPosition_ = fromXr(headLocation.pose.position);
         headOrientation_ = headLocation.pose.orientation;
         if (!panelPlaced_) placePanel();
+    }
+    // A pre-rendered room is a photo at infinity: it moves with your head. So the cinema's screen has to as
+    // well, or the picture slides off it when you lean or sit down somewhere else. (Moved off the stage by
+    // hand, a screen stays put like any other.)
+    if (theme_ == kThemeCinema && !liveCinema_) {
+        V3 moved = headPosition_ - cinemaOrigin_;
+        if (Screen* stage = screen(stageScreenId_); stage && onStage(*stage)) stage->center = stage->center + moved;
+        cinemaOrigin_ = headPosition_;
     }
 
     {
@@ -1136,6 +1388,44 @@ void Theater::frame() {
         sharpText.next = surfaceLayout;
     }
     void* screenSettings = hasLayerSettings_ ? static_cast<void*>(&sharpText) : surfaceLayout;
+    XrCompositionLayerColorScaleBiasKHR compensation{XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR};
+    compensation.colorScale = {gain_, gain_, gain_, 1};
+    compensation.colorBias = {lift_, lift_, lift_, 0};
+    compensation.next = screenSettings;
+    if (hasColorScaleBias_ && (lift_ != 0 || gain_ != 1)) screenSettings = &compensation;
+    XrCompositionLayerColorScaleBiasKHR menuCompensation = compensation;
+    XrCompositionLayerColorScaleBiasKHR roomCompensation = compensation;
+    roomCompensation.next = nullptr;
+    bool surroundings = false;  // a pre-rendered room, decoded and uploaded
+    if (environmentName(theme_) && !liveCinema_) {
+        surroundings = environment_.update(session_) && !passthroughOn_;
+        if (environment_.failed()) {
+            // The cinema can still be drawn live; any other room falls back to the dark room.
+            if (theme_ == kThemeCinema && buildLiveCinema()) {
+                environment_.unload();
+                liveCinema_ = true;
+                notifyModes();
+            } else {
+                setTheme(kThemeDark);
+            }
+        }
+    }
+    const bool cinema = theme_ == kThemeCinema && liveCinema_ && !passthroughOn_;
+    // The pre-rendered cinema lit by its big screen: while a picture plays there, fading in and out.
+    float screenLightTarget = 0;
+    if (surroundings && theme_ == kThemeCinema && environment_.screenLight(0) && hasColorScaleBias_) {
+        const Screen* stage = screen(stageScreenId_);
+        if (stage && stage->hasVideo && onStage(*stage)) screenLightTarget = kScreenGlow;
+    }
+    if ((screenLightTarget > 0) != screenLightOn_) {
+        screenLightOn_ = screenLightTarget > 0;
+        LOGI("The big screen's light %s", screenLightOn_ ? "fades in" : "fades out");
+    }
+    screenLight_ += (screenLightTarget - screenLight_) * std::min(1.0f, dt / 0.35f);
+    XrCompositionLayerColorScaleBiasKHR surroundingsCompensation = roomCompensation;
+    XrCompositionLayerCubeKHR cubes[2]{}, screenLightCubes[2]{};
+    XrCompositionLayerColorScaleBiasKHR screenLightScale{XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR};
+    const bool transparentRoom = passthroughOn_ || surroundings;
 
     if (frameState.shouldRender) {
         if (passthroughOn_) {
@@ -1144,7 +1434,42 @@ void Theater::frame() {
             layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&passthroughLayer));
         }
 
-        // Room: floor grid (dark mode) and controller rays.
+        if (surroundings) {  // the pre-rendered room, a cube map per eye, behind everything
+            for (int i = 0; i < 2; i++) {
+                cubes[i] = {XR_TYPE_COMPOSITION_LAYER_CUBE_KHR};
+                if (hasColorScaleBias_ && (lift_ != 0 || gain_ != 1)) cubes[i].next = &surroundingsCompensation;
+                cubes[i].space = local_;
+                cubes[i].eyeVisibility = i == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+                cubes[i].swapchain = environment_.swapchain(i);
+                cubes[i].imageArrayIndex = 0;
+                cubes[i].orientation = qaxis({0, 1, 0}, cinemaYaw_);
+                layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&cubes[i]));
+            }
+            // The light the picture throws into the cinema, added over the room: the layer's colour is scaled to
+            // the picture's brightness and its alpha to 0, so with premultiplied alpha the compositor adds it
+            // instead of covering what's behind (and it needs no lift: the room layer already has that).
+            if (screenLight_ > 0.002f && environment_.screenLight(0)) {
+                float level = screenLight_ * gain_;
+                screenLightScale.colorScale = {level * kScreenTint[0], level * kScreenTint[1],
+                                               level * kScreenTint[2], 0};
+                screenLightScale.colorBias = {0, 0, 0, 0};
+                for (int i = 0; i < 2; i++) {
+                    screenLightCubes[i] = cubes[i];
+                    screenLightCubes[i].next = &screenLightScale;
+                    screenLightCubes[i].layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                    screenLightCubes[i].swapchain = environment_.screenLight(i);
+                    layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&screenLightCubes[i]));
+                }
+            }
+        }
+
+        // Surroundings drawn live (the floor grid, or the cinema) and controller rays.
+        CinemaFrame room;
+        M4 roomModel{};
+        if (cinema) {
+            room = cinemaFrame();
+            roomModel = cinemaModel();
+        }
         XrViewLocateInfo locateInfo{XR_TYPE_VIEW_LOCATE_INFO};
         locateInfo.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
         locateInfo.displayTime = time;
@@ -1164,14 +1489,20 @@ void Theater::frame() {
 
             M4 viewProjection = mul(projection(views[i].fov, 0.05f, 100.0f), invertRigid(fromPose(views[i].pose)));
             V3 eyePosition = fromXr(views[i].pose.position);
-            renderer_.beginEye(eye.framebuffers[index], eye.width, eye.height, passthroughOn_);
-            if (!passthroughOn_) renderer_.drawFloor(viewProjection, eyePosition, kFloorY);
+            renderer_.beginEye(eye.framebuffers[index], eye.width, eye.height, transparentRoom);
+            if (cinema) {
+                room.eye = toCinema(eyePosition);
+                cinema_.draw(viewProjection, roomModel, room);
+            } else if (!transparentRoom) {
+                renderer_.drawFloor(viewProjection, eyePosition, kFloorY);
+            }
             for (const auto& hand : hands_) {
                 if (!hand.tracked) continue;
                 V3 end = hand.target != Target::None ? hand.hitPoint : hand.origin + hand.direction * 2.5f;
                 V3 color = hand.grabbedId >= 0 ? V3{0.45f, 0.7f, 1.0f} : V3{1, 1, 1};
                 renderer_.drawRay(viewProjection, eyePosition, hand.origin, end, color);
             }
+            renderer_.endEye();
             XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             xrReleaseSwapchainImage(eye.swapchain, &release);
 
@@ -1184,7 +1515,9 @@ void Theater::frame() {
         projectionLayer.space = local_;
         projectionLayer.viewCount = 2;
         projectionLayer.views = projectionViews;
-        if (passthroughOn_) projectionLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        if (transparentRoom) projectionLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        // The cinema is mostly shades the headset would crush to black: it gets the same lift as the screens.
+        if (cinema && hasColorScaleBias_ && (lift_ != 0 || gain_ != 1)) projectionLayer.next = &roomCompensation;
         layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&projectionLayer));
 
         // Screens, straight from the decoders. The compositor takes a limited number of layers; keep room
@@ -1194,7 +1527,7 @@ void Theater::frame() {
             if (!s.hasVideo) continue;
             if (layers.size() + 1 + reserved > maxLayers_) break;
             XrSwapchainSubImage image{s.swapchain, {{0, 0}, {s.bufferWidth, s.bufferHeight}}, 0};
-            if (curved_ && hasCylinder_) {
+            if (curved(s) && hasCylinder_) {
                 XrCompositionLayerCylinderKHR layer{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
                 layer.next = screenSettings;
                 layer.space = local_;
@@ -1257,7 +1590,8 @@ void Theater::frame() {
 
         if (panelPlaced_) {
             XrCompositionLayerQuad layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
-            layer.next = surfaceLayout;
+            menuCompensation.next = surfaceLayout;
+            layer.next = hasColorScaleBias_ && (lift_ != 0 || gain_ != 1) ? &menuCompensation : surfaceLayout;
             layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
             layer.space = local_;
             layer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -1307,10 +1641,18 @@ void Theater::run() {
     onScreenClosed_ = env_->GetMethodID(cls, "onScreenClosed", "(I)V");
     onPanelSurface_ = env_->GetMethodID(cls, "onPanelSurface", "(Landroid/view/Surface;II)V");
     onPanelPointer_ = env_->GetMethodID(cls, "onPanelPointer", "(FFZ)V");
-    onModes_ = env_->GetMethodID(cls, "onModes", "(ZZZFZ)V");
+    onModes_ = env_->GetMethodID(cls, "onModes", "(ZZZFZZI)V");
     onXrExit_ = env_->GetMethodID(cls, "onXrExit", "()V");
+    jmethodID getAssets = env_->GetMethodID(cls, "getAssets", "()Landroid/content/res/AssetManager;");
+    assetManager_ = env_->NewGlobalRef(env_->CallObjectMethod(activity, getAssets));
+    assets_ = AAssetManager_fromJava(env_, assetManager_);
 
     if (initEgl() && initXr() && initSession()) {
+        char value[PROP_VALUE_MAX] = {};  // re-tune the compensation for another headset without rebuilding
+        if (__system_property_get("debug.questdisplay.lift", value) > 0) lift_ = std::strtof(value, nullptr);
+        if (__system_property_get("debug.questdisplay.gain", value) > 0) gain_ = std::strtof(value, nullptr);
+        LOGI("Picture compensation: gain %.3f, lift %.3f (colour scale/bias %d)", gain_, lift_, hasColorScaleBias_);
+        setVivid(vivid_);
         LOGI("Theater ready (cylinder %d, passthrough %d, layer settings %d, image layout %d, hands %d)", hasCylinder_,
              hasPassthrough_, hasLayerSettings_, hasImageLayout_, hasHandInteraction_);
         notifyModes();
@@ -1333,6 +1675,8 @@ void Theater::run() {
 
 void Theater::teardown() {
     while (!screens_.empty()) closeScreen(screens_.back().id);
+    environment_.stop();  // before the assets go: it may be decoding from them
+    if (assetManager_) env_->DeleteGlobalRef(assetManager_);
     if (panelSwapchain_) xrDestroySwapchain(panelSwapchain_);
     if (panelSurface_) env_->DeleteGlobalRef(panelSurface_);
     for (XrSwapchain image : {cursorSwapchain_, barSwapchain_, cornerSwapchain_})
@@ -1410,10 +1754,22 @@ JNIEXPORT void JNICALL Java_dev_questdisplay_receiver_TheaterActivity_nativeSetR
     theater->post([theater, hz] { theater->setRefreshRate(hz); });
 }
 
+JNIEXPORT void JNICALL Java_dev_questdisplay_receiver_TheaterActivity_nativeSetVivid(JNIEnv*, jobject, jlong handle,
+                                                                                   jboolean on) {
+    Theater* theater = from(handle);
+    theater->post([theater, on] { theater->setVivid(on); });
+}
+
 JNIEXPORT void JNICALL Java_dev_questdisplay_receiver_TheaterActivity_nativeSetSharpen(JNIEnv*, jobject, jlong handle,
                                                                                      jboolean on) {
     Theater* theater = from(handle);
     theater->post([theater, on] { theater->setSharpen(on); });
+}
+
+JNIEXPORT void JNICALL Java_dev_questdisplay_receiver_TheaterActivity_nativeSetTheme(JNIEnv*, jobject, jlong handle,
+                                                                                   jint theme) {
+    Theater* theater = from(handle);
+    theater->post([theater, theme] { theater->setTheme(theme); });
 }
 
 JNIEXPORT void JNICALL Java_dev_questdisplay_receiver_TheaterActivity_nativeArrange(JNIEnv*, jobject, jlong handle) {

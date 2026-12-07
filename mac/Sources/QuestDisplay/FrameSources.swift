@@ -62,7 +62,9 @@ final class ScreenCapturer: NSObject, FrameSource, SCStreamOutput, SCStreamDeleg
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
-        config.colorSpaceName = CGColorSpace.itur_709
+        // sRGB, like the Mac's own UI: captured greys match the screen exactly. (Rec.709 re-encoded every tone:
+        // 10 % grey came out as 14 %, 30 % as 34 %.)
+        config.colorSpaceName = CGColorSpace.sRGB
         config.showsCursor = true
         config.queueDepth = 5
         return config

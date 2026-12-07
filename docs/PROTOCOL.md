@@ -19,7 +19,7 @@ All integers are big-endian. `string16` is a UTF-8 string prefixed with its byte
 
 | Type | Name | Payload |
 |---|---|---|
-| `0x80` | HELLO | version `u8` (= 3), kind `u8`, target `u32`, then two reserved `u32`s (send 0) — always the first message |
+| `0x80` | HELLO | version `u8` (= 3), kind `u8`, target `u32`, profile `u32`, reserved `u32` (send 0) — always the first message |
 | `0x81` | ACK | pts `u64` (echoed from FRAME), quest time `u32` (µs from the frame being fully received to it being sent to the display) |
 | `0x83` | LIST_DISPLAYS | *(empty)* — the picker wants a fresh display list |
 | `0x84` | ADD_DESKTOP | *(empty)* — create a new virtual desktop |
@@ -30,6 +30,16 @@ HELLO's kind is one of:
 - **0 = picker:** no stream.
 - **2 = display:** target is the Mac display ID, or 0 for the main display.
 - **3 = audio:** the Mac's sound; target is ignored. The newest audio connection gets it.
+
+HELLO's profile says how a display stream is encoded (ignored for other kinds):
+
+- **0 = standard:** the Mac's `--quality` setting (by default, native resolution when still and 2560 wide
+  in motion).
+- **1 = movie:** one size, at most 2560 wide, on the encoder's fast setting, so every frame arrives (up
+  to the capture rate, 120 fps by default).
+- **2 = coding:** native resolution when still, with three refinement passes; 2880 wide in motion.
+
+To change profile, the Quest reconnects with a new HELLO.
 
 ## Mac → Quest
 

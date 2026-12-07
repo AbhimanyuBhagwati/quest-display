@@ -27,6 +27,10 @@
         android:label="Quest Display"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
+        <!-- Horizon OS offers an app only the refresh rates of the headsets it lists here: without it the theater
+             is held at 72 Hz and asking for 90 or 120 is refused ("display refresh rate unsupported"). -->
+        <meta-data android:name="com.oculus.supportedDevices" android:value="quest3|quest3s|questpro|quest2" />
+
         <!-- The window picker. Regular Android activities show up as Quest windows (panels). -->
         <activity
             android:name=".PickerActivity"

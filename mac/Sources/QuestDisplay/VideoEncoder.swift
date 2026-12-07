@@ -28,12 +28,19 @@ struct EncoderError: Error, CustomStringConvertible {
 
 private let startCode: [UInt8] = [0, 0, 0, 1]
 
-/// Hardware (Apple media engine) encoder configured for latency: real-time mode, no frame reordering
-/// (no B-frames), low-latency rate control, and key frames only on demand.
+/// Hardware (Apple media engine) encoder configured for latency: no frame reordering (no B-frames), one frame
+/// in flight, and key frames only on demand. Two settings:
+///
+/// - text (default): low-latency rate control in real-time mode. Best for text: on scrolling code it gives
+///   ~1–5 dB more than `fast` from a quarter of the bits. But it encodes slowly (M3 Max: 2560 wide ~48 fps,
+///   3600×2338 ~28 fps), because in this mode the media engine stays at a low clock.
+/// - fast: ordinary rate control, not real-time. The engine runs flat out: 2560 wide ~82 fps in ~11 ms, 2880 wide
+///   ~67 fps, with the same picture quality on video (within 0.6 dB). Neither setting holds frames back.
 final class VideoEncoder: @unchecked Sendable {  // VideoToolbox serializes its callbacks; shared state is locked
     let codec: VideoCodec
     let width: Int
     let height: Int
+    let fast: Bool
     let lowLatencyRateControl: Bool
     var onEncoded: ((EncodedFrame) -> Void)?
 
@@ -43,10 +50,11 @@ final class VideoEncoder: @unchecked Sendable {  // VideoToolbox serializes its 
     private var lastPtsUs: UInt64 = 0
     private var nalLengthSize = 4
 
-    init(codec: VideoCodec, width: Int, height: Int, fps: Int, bitrateMbps: Double) throws {
+    init(codec: VideoCodec, width: Int, height: Int, fps: Int, bitrateMbps: Double, fast: Bool = false) throws {
         self.codec = codec
         self.width = width
         self.height = height
+        self.fast = fast
 
         func createSession(lowLatency: Bool) -> VTCompressionSession? {
             var spec: [CFString: Any] = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true]
@@ -60,7 +68,7 @@ final class VideoEncoder: @unchecked Sendable {  // VideoToolbox serializes its 
         }
 
         // Low-latency rate control isn't available for every codec/OS combination; fall back without it.
-        if let session = createSession(lowLatency: true) {
+        if !fast, let session = createSession(lowLatency: true) {
             self.session = session
             lowLatencyRateControl = true
         } else if let session = createSession(lowLatency: false) {
@@ -74,7 +82,8 @@ final class VideoEncoder: @unchecked Sendable {  // VideoToolbox serializes its 
         func set(_ key: CFString, _ value: CFTypeRef) {
             VTSessionSetProperty(session, key: key, value: value)
         }
-        set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
+        set(kVTCompressionPropertyKey_RealTime, fast ? kCFBooleanFalse : kCFBooleanTrue)
+        if fast { set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue) }
         set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
         set(kVTCompressionPropertyKey_ProfileLevel,
             codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
@@ -82,6 +91,8 @@ final class VideoEncoder: @unchecked Sendable {  // VideoToolbox serializes its 
         set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
         set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 10))
         set(kVTCompressionPropertyKey_ColorPrimaries, kCMFormatDescriptionColorPrimaries_ITU_R_709_2)
+        // Tagged Rec.709, the Quest shows the pixels as they are (measured: sRGB greys arrive within 1–3 levels).
+        // An sRGB tag makes it brighten them; an untagged stream behaves like Rec.709.
         set(kVTCompressionPropertyKey_TransferFunction, kCMFormatDescriptionTransferFunction_ITU_R_709_2)
         set(kVTCompressionPropertyKey_YCbCrMatrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2)
         VTCompressionSessionPrepareToEncodeFrames(session)

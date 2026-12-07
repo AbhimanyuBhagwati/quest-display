@@ -1,0 +1,6 @@
+# The sound's tools (Python 3.12): ./render.sh audio sets them up in build/audio-env.
+mlx-audio>=0.6.9     # Qwen3-TTS (Apache 2.0) and Whisper, on Apple Silicon
+soundfile
+pyloudnorm
+scipy
+numpy

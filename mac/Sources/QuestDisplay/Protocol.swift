@@ -23,7 +23,8 @@ enum MessageType: UInt8 {
     /// changes size (full resolution when still, smaller in motion), so the decoder is set up for this size.
     case streamInfo = 0x08
 
-    /// Quest → Mac, first message on every connection: version u8, kind u8, target u32, panel width u32, panel height u32.
+    /// Quest → Mac, first message on every connection: version u8, kind u8, target u32, profile u32 (display
+    /// streams; see `StreamProfile`), reserved u32.
     case hello = 0x80
     /// Quest → Mac: pts µs u64, time on the Quest from frame received to shown, µs u32.
     case ack = 0x81
@@ -45,6 +46,24 @@ enum StreamKind: UInt8 {
     case display = 2
     /// The Mac's sound, to play on the Quest's speakers.
     case audio = 3
+}
+
+/// How a display stream is encoded, chosen by the Quest for each connection (the theater's Movie and Coding modes).
+enum StreamProfile: UInt32 {
+    /// The `--quality` setting: the display's own pixels when still, 2560 wide in motion.
+    case standard = 0
+    /// Video: one size (2560 wide) on the encoder's fast setting, so every frame arrives (up to 120 fps).
+    case movie = 1
+    /// Text: the display's own pixels when still, plus an extra refinement pass; 2880 wide in motion.
+    case coding = 2
+
+    var name: String {
+        switch self {
+        case .standard: "standard"
+        case .movie: "Movie mode"
+        case .coding: "Coding mode"
+        }
+    }
 }
 
 enum DisplayFlags {

@@ -4,10 +4,11 @@ import ScreenCaptureKit
 
 struct Options {
     var port: UInt16 = 28200
-    var fps = 60
+    var fps = 120  // ProMotion and the theater both run at 120 Hz; the encoder skips frames it can't keep up with
     var bitrateMbps = 30.0
+    var maxBitrateMbps = 160.0  // the Quest 3 decoder's rated maximum
     var maxWidth = 3840  // --quality sharp: the display's own pixels when still (a Retina desktop is 3200×2000)
-    var motionWidth = 2560  // --quality sharp: this wide while the picture moves, to keep 60 fps
+    var motionWidth = 2560  // --quality sharp: this wide while the picture moves, to keep the frame rate up
     var codec = VideoCodec.hevc
     var listDisplays = false
     var testPattern = false
@@ -29,13 +30,13 @@ struct Options {
       --desktop-size WxH    Desktop size in points (default 1600x1000)
       --no-hidpi            Render desktops at 1x instead of Retina (less sharp, less work)
       --list-displays       List displays (with any --desktops added) and exit
-      --quality Q           sharp: the display's own pixels when still, 2560 wide at 60 fps in motion (default)
+      --quality Q           sharp: the display's own pixels when still, 2560 wide in motion (default)
                             native: always the display's own pixels (~35 fps in motion)
                             balanced: always 2560 wide · light: always 1600 wide (least work and heat)
       --max-width PX        Stream width limit, instead of --quality
-      --fps N               Max frame rate (default 60)
-      --bitrate MBPS        Bitrate for a 1600×1000 stream in Mbps; others scale with their size, up to 100
-                            (default 30)
+      --fps N               Max frame rate (default 120)
+      --bitrate MBPS        Bitrate for a 1600×1000 stream at 60 fps in Mbps; others scale with their size
+                            and frame rate, up to 160 (default 30)
       --codec hevc|h264     Video codec (default hevc)
       --port N              TCP port (default 28200)
       --test-pattern        "Main display" shows a moving test pattern instead

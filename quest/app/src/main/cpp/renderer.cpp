@@ -158,8 +158,16 @@ void Renderer::beginEye(GLuint framebuffer, int width, int height, bool transpar
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);  // everything here is premultiplied
     glClearColor(0, 0, 0, transparent ? 0.0f : 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
+    glDepthMask(GL_TRUE);
+    glClearDepthf(1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glBindVertexArray(vertexArray_);
+}
+
+void Renderer::endEye() {
+    // Depth is only needed while drawing: don't have the GPU write it out to memory.
+    const GLenum depth = GL_DEPTH_ATTACHMENT;
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depth);
 }
 
 void Renderer::drawFloor(const M4& viewProjection, V3 eye, float floorY) {
@@ -212,3 +220,4 @@ void Renderer::drawShape(Shape shape, int width, int height) {
     glDisableVertexAttribArray(1);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
+

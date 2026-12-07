@@ -13,6 +13,8 @@ final class SystemAudio: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// PCM (interleaved little-endian Int16) and its host-clock time in µs.
     var onChunk: ((Data, UInt64) -> Void)?
+    /// The capture stopped by itself (macOS can interrupt it).
+    var onStop: (() -> Void)?
 
     private var stream: SCStream?
     private let queue = DispatchQueue(label: "audio", qos: .userInteractive)
@@ -37,6 +39,7 @@ final class SystemAudio: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stop() {
+        onStop = nil
         stream?.stopCapture { _ in }
         stream = nil
     }
@@ -78,6 +81,7 @@ final class SystemAudio: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         log("Mac audio capture stopped: \(error.localizedDescription)")
+        onStop?()
     }
 }
 
@@ -180,19 +184,45 @@ final class AudioHub: @unchecked Sendable {
             return capture == nil
         }
         if needsCapture {
-            let capture = SystemAudio()
-            capture.onChunk = { [weak self] pcm, ptsUs in
-                self?.lock.withLock { self?.sink }?(pcm, ptsUs)
-            }
             do {
-                try await capture.start()
+                try await startCapture()
             } catch {
                 return error
             }
-            lock.withLock { self.capture = capture }
         }
         if muteMac { MacSpeakers.shared.mute() }
         return nil
+    }
+
+    private func startCapture() async throws {
+        let capture = SystemAudio()
+        capture.onChunk = { [weak self] pcm, ptsUs in
+            self?.lock.withLock { self?.sink }?(pcm, ptsUs)
+        }
+        // macOS sometimes interrupts a capture. The Quest is still listening (and the Mac's speakers are muted),
+        // so start a new one rather than leave everything silent.
+        capture.onStop = { [weak self] in self?.restartCapture() }
+        try await capture.start()
+        lock.withLock { self.capture = capture }
+    }
+
+    private func restartCapture() {
+        let stillWanted = lock.withLock { () -> Bool in
+            capture = nil
+            return owner != nil
+        }
+        guard stillWanted else { return }
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            guard lock.withLock({ owner != nil && capture == nil }) else { return }
+            do {
+                try await startCapture()
+                log("Mac audio capture restarted")
+            } catch {
+                log("Couldn't restart the Mac audio capture: \(error.localizedDescription); trying again")
+                restartCapture()
+            }
+        }
     }
 
     func detach(_ owner: AnyObject) {

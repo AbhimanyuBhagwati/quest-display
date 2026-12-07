@@ -11,6 +11,17 @@ import android.os.HandlerThread
 import android.view.Surface
 
 /**
+ * Surroundings when passthrough is off: a dark room with a faint floor grid, or one of the pre-rendered rooms
+ * (quest/environments): a movie theater, a black room under a starlit ceiling, an old library, a great hall with
+ * floating candles.
+ */
+const val THEME_DARK = 0
+const val THEME_CINEMA = 1
+const val THEME_STARRY = 2
+const val THEME_LIBRARY = 3
+const val THEME_HALL = 4
+
+/**
  * The theater's floating menu. The native side gives us a Surface that the compositor shows as a panel in the
  * room; we draw it with a Canvas and get pointer events (in panel pixels) from the controller rays.
  */
@@ -20,12 +31,15 @@ class TheaterMenu(private val actions: Actions) {
         fun addDesktop()
         fun removeDesktop(displayId: Int)
         fun setPassthrough(on: Boolean)
+        fun setTheme(theme: Int)
         fun setCurved(on: Boolean)
         fun hideMenu()
         fun expandMenu()
         fun arrange()
         fun setRefreshRate(hz: Float)
         fun setSharpen(on: Boolean)
+        fun setVivid(on: Boolean)
+        fun setProfile(profile: Int)
         fun leave()
     }
 
@@ -42,10 +56,13 @@ class TheaterMenu(private val actions: Actions) {
     private var showing: Set<Int> = emptySet()
     private var status = WAITING
     private var passthrough = false
+    private var theme = THEME_DARK
     private var curved = false
     private var expanded = true
     private var refreshRate = 0f
     private var sharpen = false
+    private var vivid = false
+    private var profile = PROFILE_CODING
     private var pointerX = -1f
     private var pointerY = -1f
     private var buttons = listOf<Button>()
@@ -76,8 +93,13 @@ class TheaterMenu(private val actions: Actions) {
         draw()
     }
 
-    fun setModes(passthrough: Boolean, curved: Boolean, expanded: Boolean, refreshRate: Float, sharpen: Boolean) =
+    fun setModes(
+        passthrough: Boolean, curved: Boolean, expanded: Boolean, refreshRate: Float, sharpen: Boolean, vivid: Boolean,
+        theme: Int,
+    ) =
         handler.post {
+            this.vivid = vivid
+            this.theme = theme
             this.passthrough = passthrough
             this.curved = curved
             this.expanded = expanded
@@ -85,6 +107,11 @@ class TheaterMenu(private val actions: Actions) {
             this.sharpen = sharpen
             draw()
         }
+
+    fun setProfile(profile: Int) = handler.post {
+        this.profile = profile
+        draw()
+    }
 
     /** x/y in panel pixels; negative when the ray left the panel. */
     fun pointer(x: Float, y: Float, click: Boolean) = handler.post {
@@ -132,49 +159,72 @@ class TheaterMenu(private val actions: Actions) {
         write(canvas, "Quest Display · Theater", pad, 88f, 46f, Color.WHITE, bold)
         write(canvas, status, pad, 134f, 26f, GREY, text)
 
-        // Top right: display refresh rate, and how screen text is filtered.
-        fun small(labels: List<String>, selected: Int, top: Float, width: Float, action: (Int) -> Unit) {
-            var left = this.width - pad - labels.size * width - (labels.size - 1) * 8f
-            labels.forEachIndexed { index, label ->
-                val rect = RectF(left, top, left + width, top + 50f)
-                button(canvas, rect, label, if (index == selected) ACCENT else CARD, center = true, size = 23f)
-                newButtons += Button(rect) { action(index) }
-                left += width + 8f
-            }
+        // Top right: Movie or Coding mode — how the Mac encodes every screen, and how the screens look.
+        fun mode(label: String, caption: String, value: Int, right: Float) {
+            val rect = RectF(right - 220f, 34f, right, 146f)
+            val on = profile == value
+            button(canvas, rect, "", if (on) ACCENT else CARD)
+            bold.textSize = 34f
+            bold.color = Color.WHITE
+            canvas.drawText(label, rect.centerX() - bold.measureText(label) / 2, rect.top + 54f, bold)
+            text.textSize = 21f
+            text.color = if (on) Color.WHITE else GREY
+            canvas.drawText(caption, rect.centerX() - text.measureText(caption) / 2, rect.top + 88f, text)
+            newButtons += Button(rect) { actions.setProfile(value) }
         }
-        val rates = listOf(72f, 90f, 120f)
-        if (refreshRate > 0) {
-            small(rates.map { "${it.toInt()} Hz" }, rates.indexOfFirst { kotlin.math.abs(it - refreshRate) < 1 }, 38f, 104f) {
-                actions.setRefreshRate(rates[it])
-            }
-        }
-        small(listOf("Smooth text", "Crisp text"), if (sharpen) 1 else 0, 98f, 150f) { actions.setSharpen(it == 1) }
+        mode("Coding", "sharpest text", PROFILE_CODING, width - pad)
+        mode("Movie", "vivid · 120 fps", PROFILE_MOVIE, width - pad - 232f)
 
-        // Mode switches.
+        // Surroundings.
         var x = pad
         val rowTop = 170f
         fun toggle(label: String, on: Boolean, action: () -> Unit) {
-            val w = bold.apply { textSize = 28f }.measureText(label) + 56f
+            val w = bold.apply { textSize = 26f }.measureText(label) + 44f
             val rect = RectF(x, rowTop, x + w, rowTop + 72f)
-            button(canvas, rect, label, if (on) ACCENT else CARD, center = true)
+            button(canvas, rect, label, if (on) ACCENT else CARD, center = true, size = 26f)
             newButtons += Button(rect, action)
-            x += w + 12f
+            x += w + 10f
         }
-        toggle("Dark room", !passthrough) { actions.setPassthrough(false) }
+        fun room(label: String, value: Int) = toggle(label, !passthrough && theme == value) { actions.setTheme(value) }
+        room("Dark room", THEME_DARK)
+        room("Starry", THEME_STARRY)
+        room("Library", THEME_LIBRARY)
+        room("Great hall", THEME_HALL)
+        room("Cinema", THEME_CINEMA)
         toggle("Passthrough", passthrough) { actions.setPassthrough(true) }
-        x += 28f
-        toggle("Flat", !curved) { actions.setCurved(false) }
-        toggle("Curved", curved) { actions.setCurved(true) }
-        val hide = RectF(width - pad - 190f, rowTop, width - pad, rowTop + 72f)
-        button(canvas, hide, "Minimize", CARD, center = true)
-        newButtons += Button(hide) { actions.hideMenu() }
-        val arrange = RectF(hide.left - 12f - 170f, rowTop, hide.left - 12f, rowTop + 72f)
-        button(canvas, arrange, "Arrange", CARD, center = true)
-        newButtons += Button(arrange) { actions.arrange() }
+
+        // Fine-tuning (the modes set most of these): refresh rate, screen shape, text filtering, colour.
+        var left = pad
+        val tuneTop = 262f
+        fun small(label: String, on: Boolean, w: Float, action: () -> Unit) {
+            val rect = RectF(left, tuneTop, left + w, tuneTop + 50f)
+            button(canvas, rect, label, if (on) ACCENT else CARD, center = true, size = 23f)
+            newButtons += Button(rect, action)
+            left += w + 8f
+        }
+        if (refreshRate > 0) {
+            for (hz in listOf(72f, 90f, 120f)) {
+                small("${hz.toInt()} Hz", kotlin.math.abs(hz - refreshRate) < 1, 104f) { actions.setRefreshRate(hz) }
+            }
+            left += 28f
+        }
+        small("Flat", !curved, 104f) { actions.setCurved(false) }
+        small("Curved", curved, 104f) { actions.setCurved(true) }
+        left += 28f
+        small("Smooth text", !sharpen, 150f) { actions.setSharpen(false) }
+        small("Crisp text", sharpen, 150f) { actions.setSharpen(true) }
+        small("Vivid colour", vivid, 150f) { actions.setVivid(!vivid) }
 
         // Displays and desktops: click to put one on a screen in the room.
-        write(canvas, "SCREENS", pad, 300f, 22f, GREY, bold)
-        var y = 318f
+        val listTop = 334f
+        write(canvas, "SCREENS", pad, listTop + 34f, 22f, GREY, bold)
+        val hide = RectF(width - pad - 170f, listTop, width - pad, listTop + 50f)
+        button(canvas, hide, "Minimize", CARD, center = true, size = 23f)
+        newButtons += Button(hide) { actions.hideMenu() }
+        val arrange = RectF(hide.left - 8f - 150f, listTop, hide.left - 8f, listTop + 50f)
+        button(canvas, arrange, "Arrange", CARD, center = true, size = 23f)
+        newButtons += Button(arrange) { actions.arrange() }
+        var y = listTop + 64f
         val rowHeight = 78f
         val maxRows = 4
         for (display in displays.take(maxRows)) {
